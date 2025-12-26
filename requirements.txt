@@ -1,0 +1,6 @@
+# Core dependencies for data collection
+numpy>=1.21
+h5py>=3.7
+
+# Optional: for Isaac Lab integration (installed separately via Omniverse)
+# isaacsim>=2023.1  # provided by NVIDIA installer

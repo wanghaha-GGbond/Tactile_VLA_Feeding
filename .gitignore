@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.local
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data / checkpoints / logs
+data/
+checkpoints/
+logs/
+*.h5
+*.npz
+*.pth
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# pytest
+.pytest_cache/
+
+# other
+*.log
