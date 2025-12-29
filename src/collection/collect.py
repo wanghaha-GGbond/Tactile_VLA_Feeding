@@ -79,6 +79,26 @@ parser.add_argument("--max-steps", type=int, default=270,
 parser.add_argument("--output", "-o", type=str, 
                     default="data/sim_tactile_data/feeding_dataset.hdf5")
 parser.add_argument("--seed", type=int, default=42)
+
+# Slip labeling / augmentation
+parser.add_argument("--slip-v-thresh", type=float, default=0.01,
+                    help="Slip tangential velocity threshold (m/s)")
+parser.add_argument("--slip-f-thresh", type=float, default=0.3,
+                    help="Contact gating normal-force threshold (N)")
+parser.add_argument("--slip-augment", action="store_true",
+                    help="Enable slip augmentation (looser grasp + shaking during motion)")
+parser.add_argument("--slip-augment-prob", type=float, default=0.3,
+                    help="Probability of enabling slip augmentation per-episode")
+parser.add_argument("--slip-grip-gap", type=float, default=0.004,
+                    help="If slip-augment: keep gripper at least this open (m) during motion")
+parser.add_argument("--slip-shake-j7-amp", type=float, default=0.25,
+                    help="If slip-augment: joint7 shake amplitude (rad)")
+parser.add_argument("--slip-shake-hz", type=float, default=2.0,
+                    help="If slip-augment: joint7 shake frequency (Hz)")
+
+# Arm motion (joint-space trajectory)
+parser.add_argument("--enable-arm-motion", action="store_true",
+                    help="Move the arm through lift/transport/feed/retract phases (joint-space)")
 parser.add_argument("--list-foods", action="store_true", help="List available foods and exit")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -174,9 +194,45 @@ def main():
     
     # Setup slip labeler
     slip_labeler = SlipLabeler(SlipLabelerConfig(
-        v_tangent_thresh=0.01,
-        normal_force_thresh=0.3,  # Lower threshold for soft foods
+        v_tangent_thresh=float(args.slip_v_thresh),
+        normal_force_thresh=float(args.slip_f_thresh),
     ))
+
+    # Simple joint-space target poses for arm motion (heuristics; no IK)
+    lift_arm_pos = home_arm_pos.clone()
+    lift_arm_pos[1] = lift_arm_pos[1] + 0.25
+    lift_arm_pos[3] = lift_arm_pos[3] + 0.20
+
+    mouth_arm_pos = home_arm_pos.clone()
+    mouth_arm_pos[0] = mouth_arm_pos[0] + 0.50
+    mouth_arm_pos[1] = mouth_arm_pos[1] + 0.35
+    mouth_arm_pos[3] = mouth_arm_pos[3] + 0.45
+    mouth_arm_pos[5] = mouth_arm_pos[5] - 0.25
+
+    def _lerp(a: torch.Tensor, b: torch.Tensor, t: float) -> torch.Tensor:
+        tt = float(np.clip(t, 0.0, 1.0))
+        return a * (1.0 - tt) + b * tt
+
+    def _arm_target_from_policy(policy: FeedingPolicy) -> torch.Tensor:
+        if not args.enable_arm_motion:
+            return home_arm_pos
+
+        phase = policy.current_phase
+        phase_len = max(1, policy.get_phase_duration(phase))
+        prog = float(policy.step_in_phase) / float(phase_len)
+
+        if phase in [FeedingPhase.APPROACH, FeedingPhase.GRASP]:
+            return home_arm_pos
+        if phase == FeedingPhase.LIFT:
+            return _lerp(home_arm_pos, lift_arm_pos, prog)
+        if phase == FeedingPhase.TRANSPORT:
+            return _lerp(lift_arm_pos, mouth_arm_pos, prog)
+        if phase == FeedingPhase.FEED:
+            return mouth_arm_pos
+        if phase == FeedingPhase.RETRACT:
+            return _lerp(mouth_arm_pos, home_arm_pos, prog)
+
+        return home_arm_pos
     
     # Prepare output
     output_path = Path(args.output)
@@ -212,6 +268,8 @@ def main():
                 ),
             )
             policy = FeedingPolicy(policy_cfg)
+
+            make_slip = bool(args.slip_augment and (np.random.rand() < float(args.slip_augment_prob)))
             
             # Open gripper and stabilize
             for _ in range(30):
@@ -286,12 +344,17 @@ def main():
                     palm_vel = robot.data.body_lin_vel_w[0, palm_idx].cpu().numpy().astype(np.float64)
                     
                     # Slip label
-                    total_f = left_f + right_f
-                    f_mag = float(torch.norm(total_f).item())
-                    contact_n = (-total_f / f_mag).cpu().numpy() if f_mag > 0.01 else None
-                    label = slip_labeler.compute(obj_vel, palm_vel, contact_n, f_mag)
-                    
-                    if f_mag > 0.01:  # Lower threshold to detect light contacts
+                    # IMPORTANT: do NOT use (left+right) net force magnitude for contact gating.
+                    # In a symmetric two-finger grasp, forces can cancel out.
+                    left_mag = float(torch.norm(left_f).item())
+                    right_mag = float(torch.norm(right_f).item())
+                    contact_force = left_mag + right_mag
+
+                    # For two-finger grasp we don't have a reliable single contact normal.
+                    # Pass None and gate using total contact force.
+                    label = slip_labeler.compute(obj_vel, palm_vel, None, contact_force)
+
+                    if contact_force > 0.01:
                         ep_contact_steps += 1
                     
                     # Write step
@@ -305,10 +368,22 @@ def main():
                     
                     # Update policy
                     grip_target, done = policy.step()
+
+                    # Arm target (optionally moving to mouth)
+                    arm_target = _arm_target_from_policy(policy)
+
+                    # Optional slip augmentation: loosen grasp and shake wrist during motion
+                    if make_slip and policy.current_phase in [FeedingPhase.LIFT, FeedingPhase.TRANSPORT]:
+                        grip_target = max(float(grip_target), float(args.slip_grip_gap))
+                    if make_slip and policy.current_phase == FeedingPhase.TRANSPORT:
+                        arm_target = arm_target.clone()
+                        arm_target[6] = arm_target[6] + float(args.slip_shake_j7_amp) * float(
+                            np.sin(2.0 * np.pi * float(args.slip_shake_hz) * float(timestamp))
+                        )
                     
                     # Apply joint targets
                     target = robot.data.joint_pos.clone()
-                    target[0, :7] = home_arm_pos
+                    target[0, :7] = arm_target
                     target[0, 7:9] = grip_target
                     robot.set_joint_position_target(target)
                     
@@ -324,6 +399,10 @@ def main():
                 writer.set_episode_attr("food_mass", food_cfg.mass)
                 writer.set_episode_attr("food_shape", food_cfg.shape)
                 writer.set_episode_attr("contact_steps", ep_contact_steps)
+                writer.set_episode_attr("slip_v_thresh", float(args.slip_v_thresh))
+                writer.set_episode_attr("slip_f_thresh", float(args.slip_f_thresh))
+                writer.set_episode_attr("slip_augment", int(make_slip))
+                writer.set_episode_attr("arm_motion", int(bool(args.enable_arm_motion)))
                 
             total_steps_collected += ep_steps
             total_contact_steps += ep_contact_steps

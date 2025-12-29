@@ -18,6 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def analyze_dataset(path: str, show_plots: bool = True):
     """Analyze dataset quality and print statistics."""
+
+    def _fmt_attr(v):
+        if v is None:
+            return None
+        if isinstance(v, bytes):
+            return v.decode("utf-8", errors="replace").strip()
+        if isinstance(v, str):
+            return v.strip()
+        if isinstance(v, np.ndarray) and v.shape == ():
+            return _fmt_attr(v.item())
+        return v
     
     print("=" * 60)
     print(f"Dataset Analysis: {Path(path).name}")
@@ -45,6 +56,7 @@ def analyze_dataset(path: str, show_plots: bool = True):
         all_torques = []
         all_labels = []
         ep_lengths = []
+        per_ep_stats = []
         
         for ep in episodes:
             grp = get_ep(ep)
@@ -53,6 +65,26 @@ def analyze_dataset(path: str, show_plots: bool = True):
             tac = grp["tactile_force"][:]
             tor = grp["joint_torque"][:]
             lab = grp["label"][:]
+
+            force_mag = np.linalg.norm(tac, axis=1)
+            contact_steps_001 = int((force_mag > 0.01).sum())
+            contact_steps_01 = int((force_mag > 0.1).sum())
+            slip_steps = int((lab == 1).sum())
+            slip_steps_in_contact = int(((lab == 1) & (force_mag > 0.01)).sum())
+
+            ep_attrs = dict(grp.attrs.items())
+            per_ep_stats.append(
+                {
+                    "episode": ep,
+                    "steps": int(len(ts)),
+                    "force_max": float(force_mag.max()) if len(force_mag) else 0.0,
+                    "contact_steps_001": contact_steps_001,
+                    "contact_steps_01": contact_steps_01,
+                    "slip_steps": slip_steps,
+                    "slip_steps_in_contact": slip_steps_in_contact,
+                    "attrs": ep_attrs,
+                }
+            )
             
             all_timestamps.append(ts)
             all_images.append(img)
@@ -74,6 +106,47 @@ def analyze_dataset(path: str, show_plots: bool = True):
         print(f"   Total steps: {total_steps}")
         print(f"   Steps per episode: {np.mean(ep_lengths):.1f} ± {np.std(ep_lengths):.1f}")
         print(f"   Min/Max: {min(ep_lengths)} / {max(ep_lengths)}")
+
+        print(f"\n🧾 Per-episode contact/slip (thresholds: |F|>0.01 and |F|>0.1):")
+        for s in per_ep_stats:
+            contact_ratio_001 = (s["contact_steps_001"] / s["steps"]) if s["steps"] else 0.0
+            contact_ratio_01 = (s["contact_steps_01"] / s["steps"]) if s["steps"] else 0.0
+            slip_ratio_all = (s["slip_steps"] / s["steps"]) if s["steps"] else 0.0
+            slip_ratio_in_contact = (
+                (s["slip_steps_in_contact"] / s["contact_steps_001"]) if s["contact_steps_001"] else 0.0
+            )
+
+            attrs = s["attrs"]
+            attr_contact_steps = _fmt_attr(attrs.get("contact_steps", None))
+            food_type = _fmt_attr(attrs.get("food_type", None))
+            slip_v = _fmt_attr(attrs.get("slip_v_thresh", None))
+            slip_f = _fmt_attr(attrs.get("slip_f_thresh", None))
+            slip_aug = _fmt_attr(attrs.get("slip_augment", None))
+            arm_motion = _fmt_attr(attrs.get("arm_motion", None))
+
+            extra = []
+            if food_type is not None:
+                extra.append(f"food={food_type}")
+            if attr_contact_steps is not None:
+                extra.append(f"attr_contact_steps={int(attr_contact_steps)}")
+            if slip_v is not None:
+                extra.append(f"v_th={float(slip_v):g}")
+            if slip_f is not None:
+                extra.append(f"f_th={float(slip_f):g}")
+            if slip_aug is not None:
+                extra.append(f"augment={int(slip_aug)}")
+            if arm_motion is not None:
+                extra.append(f"arm_motion={int(arm_motion)}")
+            extra_str = (" | " + ", ".join(extra)) if extra else ""
+
+            print(
+                f"   {s['episode']}: steps={s['steps']}, Fmax={s['force_max']:.3f}, "
+                f"contact@0.01={s['contact_steps_001']} ({contact_ratio_001*100:.1f}%), "
+                f"contact@0.1={s['contact_steps_01']} ({contact_ratio_01*100:.1f}%), "
+                f"slip={s['slip_steps']} ({slip_ratio_all*100:.1f}%), "
+                f"slip_in_contact@0.01={slip_ratio_in_contact*100:.1f}%"
+                f"{extra_str}"
+            )
         
         # Timestamp analysis
         print(f"\n⏱️  Timestamps:")
@@ -105,8 +178,10 @@ def analyze_dataset(path: str, show_plots: bool = True):
         
         # Check for contact events
         force_mag = np.linalg.norm(tactile, axis=1)
-        contact_ratio = np.mean(force_mag > 0.1)
-        print(f"   Contact ratio (|F|>0.1): {contact_ratio*100:.1f}%")
+        contact_ratio_001 = np.mean(force_mag > 0.01)
+        contact_ratio_01 = np.mean(force_mag > 0.1)
+        print(f"   Contact ratio (|F|>0.01): {contact_ratio_001*100:.1f}%")
+        print(f"   Contact ratio (|F|>0.1):  {contact_ratio_01*100:.1f}%")
         
         # Joint torque analysis
         print(f"\n🔧 Joint Torques ({torques.shape}):")
@@ -130,12 +205,19 @@ def analyze_dataset(path: str, show_plots: bool = True):
         issues = []
         if black_ratio > 0.5:
             issues.append("Many black images (camera may not be rendering)")
-        if contact_ratio < 0.01:
+        if contact_ratio_001 < 0.01:
             issues.append("Very few contact events detected")
         if np.std(torques) < 0.001:
             issues.append("Joint torques have no variance")
         if len(unique) == 1:
             issues.append("Only one label class present")
+        else:
+            # Heuristic: warn if slip is extremely imbalanced.
+            slip_ratio = float(np.mean(labels == 1)) if len(labels) else 0.0
+            if slip_ratio < 0.01:
+                issues.append("Very few slip=1 labels (hard to train slip predictor)")
+            if slip_ratio > 0.99:
+                issues.append("Almost all labels are slip=1 (threshold may be too low)")
         
         if issues:
             print("   ⚠️  Potential Issues:")
